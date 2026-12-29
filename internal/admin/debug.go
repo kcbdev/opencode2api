@@ -180,6 +180,7 @@ func (a *Server) handleDebugInference(w http.ResponseWriter, r *http.Request) {
 	requestID := recorder.Header().Get("x-request-id")
 	if trace.Channel != "" {
 		route.Anonymous = trace.Anonymous
+		route.AnonymousFallback = false
 		route.Tier = config.Tier(trace.Tier)
 		route.KeyID = trace.KeyID
 		route.Channel = trace.Channel

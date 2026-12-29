@@ -289,7 +289,9 @@ function renderRouteModels() {
     .filter((item) => !query || item.model.toLowerCase().includes(query))
     .forEach((item) => {
       const eligibility = item.anonymous_eligibility || {};
-      const plan = [...(item.anonymous ? ["anonymous"] : []), ...(item.key_tiers || [])];
+      const plan = item.anonymous
+        ? ["anonymous", ...(item.key_tiers || [])]
+        : [...(item.key_tiers || []), ...(item.anonymous_fallback ? ["anonymous"] : [])];
       host.append(
         el("tr", {}, [
           el("td", { class: "mono", text: item.model }),

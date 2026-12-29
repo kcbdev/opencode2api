@@ -677,10 +677,13 @@ func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body 
 	}
 	// One verbatim body serves every tier: a decision payload has no per-tier
 	// encoding, so no protocol conversion is attempted.
-	bodies := make(map[config.Tier][]byte, len(route.KeyTiers)+1)
+	bodies := make(map[config.Tier][]byte, len(route.KeyTiers)+2)
 	bodies[route.Tier] = body
 	for _, tier := range route.KeyTiers {
 		bodies[tier] = body
+	}
+	if route.AnonymousFallback {
+		bodies[config.TierZen] = body
 	}
 	ids := identity.DeriveRequestIDs(r, payload, callerScope(r.Context()))
 	if meta != nil {
@@ -768,8 +771,8 @@ func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body 
 // request cannot be converted for is skipped; only a conversion failure on
 // the preferred tier is an error.
 func (g *Gateway) prepareRouteBodies(from wire.Protocol, route models.Route, input map[string]any) (map[config.Tier][]byte, error) {
-	tiers := make([]config.Tier, 0, len(route.KeyTiers)+1)
-	seen := make(map[config.Tier]bool, len(route.KeyTiers)+1)
+	tiers := make([]config.Tier, 0, len(route.KeyTiers)+2)
+	seen := make(map[config.Tier]bool, len(route.KeyTiers)+2)
 	addTier := func(tier config.Tier) {
 		if tier != config.TierZen && tier != config.TierGo || seen[tier] {
 			return
@@ -778,6 +781,9 @@ func (g *Gateway) prepareRouteBodies(from wire.Protocol, route models.Route, inp
 		tiers = append(tiers, tier)
 	}
 	addTier(route.Tier)
+	if route.AnonymousFallback {
+		addTier(config.TierZen)
+	}
 	for _, tier := range route.KeyTiers {
 		addTier(tier)
 	}

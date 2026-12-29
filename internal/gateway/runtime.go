@@ -738,6 +738,7 @@ func (m *RuntimeController) DebugRouteForTier(model string, tier config.Tier) (m
 	}
 	diagnostic.RouteError = ""
 	diagnostic.Tier, diagnostic.Anonymous = route.Tier, false
+	diagnostic.AnonymousFallback = false
 	diagnostic.KeyTiers = []config.Tier{tier}
 	diagnostic.NativeProtocol, diagnostic.NativeProtocols = route.Protocol, route.Protocols
 	if connection := gateway.tierOAuth(tier); connection != nil {

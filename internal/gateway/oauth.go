@@ -485,6 +485,7 @@ func (g *Gateway) routeDiagnostic(model string, requested wire.Protocol) models.
 	}
 	diagnostic.RouteError = ""
 	diagnostic.Tier, diagnostic.Anonymous = route.Tier, route.Anonymous
+	diagnostic.AnonymousFallback = route.AnonymousFallback
 	diagnostic.KeyTiers = route.KeyTiers
 	diagnostic.NativeProtocol, diagnostic.NativeProtocols = route.Protocol, route.Protocols
 	if connection := g.tierOAuth(route.Tier); connection != nil && !route.Anonymous {

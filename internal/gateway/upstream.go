@@ -294,11 +294,13 @@ func stripStaleReasoningInputs(route models.Route, bodies map[config.Tier][]byte
 // that produced it, and the attempt count so far (attemptOffset plus the
 // attempts made here). A debug key override short-circuits to that single key
 // and reports its attempt including attemptOffset. Otherwise an anonymous
-// route first tries the free tier, then every tier in route.KeyTiers order (a
-// keyed Zen or Go route without KeyTiers uses its own tier) until one returns
-// 2xx. Without a success it returns the last HTTP response, whose body is still
-// open, in preference to the last error. Once ctx is done it no longer enters
-// the key tiers.
+// route tries the free tier, then every tier in route.KeyTiers order. A keyed
+// route tries its key tiers in route.KeyTiers order and, when
+// route.AnonymousFallback is set, tries the anonymous lane once every keyed
+// tier has failed (a keyed Zen or Go route without KeyTiers uses its own tier)
+// until one returns 2xx. Without a success it returns the last HTTP response,
+// whose body is still open, in preference to the last error. Once ctx is done
+// it no longer enters another lane or key tier.
 func (g *Gateway) doUpstreamTiers(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int) (response *http.Response, resultRoute models.Route, resultAttempts int, resultErr error) {
 	var lastResponse *http.Response
 	defer func() {
@@ -373,6 +375,7 @@ func (g *Gateway) doUpstreamTiers(ctx context.Context, route models.Route, bodie
 		keyRoute := route
 		keyRoute.Tier = tier
 		keyRoute.Anonymous = false
+		keyRoute.AnonymousFallback = false
 		keyRoute.Protocol = route.ProtocolFor(tier)
 		bufferRetryResponse(lastResponse)
 		resp, err, used := g.doKeyUpstream(ctx, keyRoute, bodies, ids, attempts)
@@ -396,6 +399,44 @@ func (g *Gateway) doUpstreamTiers(ctx context.Context, route models.Route, bodie
 			}
 		}
 		if err != nil {
+			lastErr = err
+		}
+	}
+	if route.AnonymousFallback && ctx.Err() == nil && len(bodies[config.TierZen]) > 0 {
+		// Keys are exhausted or failed. Make the anonymous lane the last
+		// resort for free models instead of the first attempt on every request.
+		anonRoute := route
+		anonRoute.Tier = config.TierZen
+		anonRoute.Protocol = route.ProtocolFor(config.TierZen)
+		anonRoute.Anonymous = true
+		anonRoute.AnonymousFallback = false
+		bufferRetryResponse(lastResponse)
+		g.logger.Debug("keyed request did not succeed; entering anonymous fallback", "component", "upstream", "event", "anonymous_fallback", "request_id", ids.Request, "attempts", attempts, "key_tiers", route.KeyTiers)
+		resp, err, used := g.doAnonymousUpstream(ctx, anonRoute, bodies, ids, attempts)
+		attempts += used
+		if err == nil && resp != nil && resp.StatusCode/100 == 2 {
+			return resp, anonRoute, attempts, nil
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			if resp != nil && resp != lastResponse {
+				httpx.DrainAndClose(resp.Body)
+			}
+			return nil, effectiveRoute, attempts, ctx.Err()
+		}
+		if errors.Is(err, errDeterministicClientRejection) && resp != nil {
+			if lastResponse != nil && lastResponse != resp {
+				httpx.DrainAndClose(lastResponse.Body)
+			}
+			return resp, anonRoute, attempts, nil
+		}
+		if resp != nil {
+			if lastResponse == nil {
+				lastResponse = resp
+			} else if lastResponse != resp {
+				httpx.DrainAndClose(resp.Body)
+			}
+		}
+		if err != nil && lastErr == nil && lastResponse == nil {
 			lastErr = err
 		}
 	}

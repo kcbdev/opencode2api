@@ -30,6 +30,11 @@ type Route struct {
 	// Anonymous marks a route that starts on the anonymous lane with the
 	// public credential; Tier is then always Zen.
 	Anonymous bool
+	// AnonymousFallback marks a keyed route that tries its key tiers first and
+	// falls back to the anonymous lane only when every keyed tier fails. Tier
+	// and KeyTiers describe the keyed plan; the fallback always uses the Zen
+	// public credential and protocol.
+	AnonymousFallback bool
 	// KeyTiers is the ordered authenticated fallback plan. Anonymous requests
 	// always start on Zen, then enter this list when the public credential does
 	// not succeed.
@@ -49,6 +54,7 @@ type RouteDiagnostic struct {
 	AvailableGo          bool                          `json:"available_go"`
 	Tier                 config.Tier                   `json:"tier,omitempty"`
 	Anonymous            bool                          `json:"anonymous"`
+	AnonymousFallback    bool                          `json:"anonymous_fallback,omitempty"`
 	KeyID                string                        `json:"key_id,omitempty"`
 	Channel              string                        `json:"channel,omitempty"`
 	Attempts             int                           `json:"attempts,omitempty"`
@@ -317,11 +323,12 @@ func (c *ModelCatalog) CopyState(source *ModelCatalog) {
 	c.mu.Unlock()
 }
 
-// Route plans how model is served given which credentials exist. A free model
-// can start on the anonymous lane when hasAnonymous is set; otherwise, and as
-// the fallback, the key tiers are tried in prefer order. It fails when the probes
-// disabled the model, when models.free_only hides it, or when no lane or tier
-// can serve it.
+// Route plans how model is served given which credentials exist. A route with
+// configured keys tries the key tiers in prefer order first and, for a free
+// model when hasAnonymous is set, falls back to the anonymous lane only when
+// every keyed tier fails. With no keys a free model starts on the anonymous
+// lane. It fails when the probes disabled the model, when models.free_only
+// hides it, or when no lane or tier can serve it.
 func (c *ModelCatalog) Route(model string, hasZenKeys, hasGoKeys, hasAnonymous bool) (Route, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -337,18 +344,22 @@ func (c *ModelCatalog) routeLocked(model string, hasZenKeys, hasGoKeys, hasAnony
 	}
 	keyTiers := c.keyTierOrderLocked(model, hasZenKeys, hasGoKeys)
 	// OpenCode's public credential belongs to the Zen tier. Every free model
-	// starts there unless the Zen capability data marks it unsupported, even if
+	// can use it unless the Zen capability data marks it unsupported, even if
 	// the current catalog only advertises it on Go: an upstream rejection will
 	// move the request into the authenticated fallback plan.
 	decision := c.anonymousDecision(model)
-	if hasAnonymous && decision.Allowed && (c.protocols[model] != "" || !c.unsupported[config.TierZen][model]) &&
-		(len(c.zen) == 0 && len(c.goModels) == 0 || c.zen[model] || c.goModels[model]) {
+	anonymousAllowed := hasAnonymous && decision.Allowed && (c.protocols[model] != "" || !c.unsupported[config.TierZen][model]) &&
+		(len(c.zen) == 0 && len(c.goModels) == 0 || c.zen[model] || c.goModels[model])
+	if len(keyTiers) > 0 {
+		// Configured keys always go first: an exhausted anonymous lane or its
+		// WARP rotation must not delay or drain requests a key can serve. The
+		// anonymous lane stays available as the last fallback for free models.
+		protocols := c.protocolsForLocked(model, keyTiers, anonymousAllowed)
+		return Route{ID: model, Tier: keyTiers[0], Protocol: protocols[keyTiers[0]], Protocols: protocols, KeyTiers: keyTiers, AnonymousFallback: anonymousAllowed}, nil
+	}
+	if anonymousAllowed {
 		protocols := c.protocolsForLocked(model, keyTiers, true)
 		return Route{ID: model, Tier: config.TierZen, Protocol: protocols[config.TierZen], Protocols: protocols, Anonymous: true, KeyTiers: keyTiers}, nil
-	}
-	if len(keyTiers) > 0 {
-		protocols := c.protocolsForLocked(model, keyTiers, false)
-		return Route{ID: model, Tier: keyTiers[0], Protocol: protocols[keyTiers[0]], Protocols: protocols, KeyTiers: keyTiers}, nil
 	}
 	return Route{}, fmt.Errorf("model %q is not available in the configured Zen or Go pools", model)
 }
@@ -530,6 +541,7 @@ func (c *ModelCatalog) Diagnostic(model string, requested wire.Protocol, hasZenK
 	diagnostic.NativeProtocol = route.Protocol
 	diagnostic.NativeProtocols = route.Protocols
 	diagnostic.Tier, diagnostic.Anonymous = route.Tier, route.Anonymous
+	diagnostic.AnonymousFallback = route.AnonymousFallback
 	diagnostic.KeyTiers = append([]config.Tier(nil), route.KeyTiers...)
 	return diagnostic
 }

@@ -266,6 +266,7 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 	var lastErr error
 	blocked, halted := false, false
 	attempts := 0
+	lastStatus := 0
 	triedEgresses := make(map[string]bool)
 	for attempts < limit {
 		if ctx.Err() != nil {
@@ -275,7 +276,7 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 			break
 		}
 		leaseBlocked := false
-		lastStatus := 0
+		lastStatus = 0
 		for index, baseURL := range upstreams {
 			if ctx.Err() != nil {
 				break
@@ -360,6 +361,15 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 				g.logger.Warn("anonymous lane circuit breaker opened", "component", "upstream", "event", "anonymous_breaker_open", "status", lastStatus, "paused_for", pause.String())
 				break
 			}
+		}
+	}
+	if !halted && ctx.Err() == nil && lastStatus == http.StatusTooManyRequests {
+		// A 429 is exit-scoped and the pool has already retired the exit, but
+		// the lane still failed this pass. Count it once toward the breaker so
+		// an exhausted free tier pauses the anonymous lane instead of draining
+		// WARP exits on every request that falls back to it.
+		if pause, tripped := g.anonymous.NoteFailure(); tripped {
+			g.logger.Warn("anonymous lane circuit breaker opened", "component", "upstream", "event", "anonymous_breaker_open", "status", lastStatus, "paused_for", pause.String())
 		}
 	}
 	if errors.Is(ctx.Err(), context.Canceled) {
