@@ -161,11 +161,24 @@ func warpFailReason(err error) string {
 	}
 }
 
+// warpReportsExit reports whether an upstream response should be reported to
+// the exit pool for retirement. Both 403 and 429 can be exit-scoped, but on
+// the Zen key lane a 429 is the key's rate limit, so only 403 retires an exit
+// there.
+func warpReportsExit(status int, retireOn429 bool) bool {
+	if status == http.StatusForbidden {
+		return true
+	}
+	return retireOn429 && status == http.StatusTooManyRequests
+}
+
 // doWARPAttempt sends one prepared request through an acquired WARP exit,
 // feeds the outcome back into the pool, and returns the response with a body
-// that releases the exit when closed. The egress label is returned for
-// telemetry ("warp:<public address>").
-func (g *Gateway) doWARPAttempt(ctx context.Context, req *http.Request, baseURL, model string, firstEventTimeout time.Duration) (*http.Response, string, error) {
+// that releases the exit when closed. retireOn429 tells the pool to retire
+// the exit on a 429; the anonymous lane sets it, while keyed lanes leave it
+// false because there a 429 is handled by cooling the key instead. The egress
+// label is returned for telemetry ("warp:<public address>").
+func (g *Gateway) doWARPAttempt(ctx context.Context, req *http.Request, baseURL, model string, firstEventTimeout time.Duration, retireOn429 bool) (*http.Response, string, error) {
 	lease, err := g.warp.Acquire(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -189,11 +202,8 @@ func (g *Gateway) doWARPAttempt(ctx context.Context, req *http.Request, baseURL,
 		owned.close()
 		return nil, label, err
 	}
-	if !diagnostic {
-		var body []byte
-		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-			body = peekResponseBody(resp)
-		}
+	if !diagnostic && warpReportsExit(resp.StatusCode, retireOn429) {
+		body := peekResponseBody(resp)
 		var retryAfter time.Duration
 		if resp.StatusCode == http.StatusTooManyRequests {
 			retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
@@ -294,7 +304,7 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 			}
 			setRequestCredential(ctx, config.TierZen, "anonymous", "anonymous", true, nil)
 			started := time.Now()
-			resp, egress, err := g.doWARPAttempt(ctx, req, baseURL, route.ID, firstEventTimeout)
+			resp, egress, err := g.doWARPAttempt(ctx, req, baseURL, route.ID, firstEventTimeout, true)
 			duration := time.Since(started)
 			lastResponse = replaceRetryResponse(lastResponse, resp)
 			if ctx.Err() != nil {
@@ -418,10 +428,15 @@ func (g *Gateway) observeKeyResultWARP(ctx context.Context, nodes *upstreamNodes
 		// never judged this key. The pool already retired the exit.
 		return
 	}
-	// A 429 or a network-abuse 403 is scoped to the WARP exit, which the pool
-	// has just retired; holding it against the key would stop a single-key
-	// rotation after the first attempt instead of retrying on a fresh exit.
-	if resp != nil && (resp.StatusCode == http.StatusTooManyRequests || peekNetworkAbuseBlock(resp)) {
+	// A 429 on the key lane is the key's rate limit: doWARPAttempt leaves the
+	// exit in the pool, and the key cools so the next attempt rotates keys.
+	if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+		nodes.MarkFailure(node, resp, err)
+		return
+	}
+	// A network-abuse 403 is scoped to the WARP exit, which the pool has just
+	// retired; holding it against the key would cool a healthy key.
+	if resp != nil && peekNetworkAbuseBlock(resp) {
 		return
 	}
 	nodes.MarkFailure(node, resp, err)

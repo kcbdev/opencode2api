@@ -165,7 +165,7 @@ func (g *Gateway) probeFreeModel(ctx context.Context, model string) probeResult 
 			return probeResult{reason: "canceled"}
 		}
 		run := func(effort string) probeResult {
-			return g.probeAttempt(ctx, lane.client, lane.baseURL, lane.key, model, protocol, ids, effort, lane.warp)
+			return g.probeAttempt(ctx, lane.client, lane.baseURL, lane.key, model, protocol, ids, effort, lane.warp, lane.name == "anonymous")
 		}
 		result = run("")
 		result.channel = lane.name
@@ -218,12 +218,14 @@ func (g *Gateway) probeFreeModel(ctx context.Context, model string) probeResult 
 // and classifies the result. Unlike live traffic it bypasses
 // doInferenceAttempt and records nothing against keys or proxies. When overWARP
 // is set the probe leaves through an acquired WARP exit instead of client, and
-// the pool sees the outcome (Report on a response, Fail on a transport error).
+// the pool sees the outcome (Report on a response, Fail on a transport error);
+// anonymousWARP lets a 429 retire the exit, while a keyed probe leaves it to
+// the key lane policy.
 // Success requires a 2xx whose SSE stream collapses cleanly or whose JSON
 // document has the protocol's result field; a failure carries a reason code
 // (http_<status>, model_unavailable, probe_timeout, warp_unavailable, ...) and
 // whether the upstream rejected the reasoning effort.
-func (g *Gateway) probeAttempt(parent context.Context, client *http.Client, baseURL, key, model string, protocol wire.Protocol, ids identity.RequestIDs, effort string, overWARP bool) probeResult {
+func (g *Gateway) probeAttempt(parent context.Context, client *http.Client, baseURL, key, model string, protocol wire.Protocol, ids identity.RequestIDs, effort string, overWARP, anonymousWARP bool) probeResult {
 	b, err := probePayload(model, protocol, effort, models.IsV1Upstream(baseURL), g.cfg.Upstream.PromptEnvironment)
 	if err != nil {
 		return probeResult{reason: "request_conversion_error"}
@@ -240,7 +242,7 @@ func (g *Gateway) probeAttempt(parent context.Context, client *http.Client, base
 	if overWARP {
 		// The probe context already bounds the attempt; no first-event or
 		// attempt deadline applies on top of it.
-		resp, _, err = g.doWARPAttempt(ctx, req, baseURL, model, 0)
+		resp, _, err = g.doWARPAttempt(ctx, req, baseURL, model, 0, anonymousWARP)
 	} else {
 		resp, err = client.Do(req)
 	}
