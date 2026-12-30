@@ -410,6 +410,7 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 	}
 	if current != nil {
 		next.gateway.catalog.CopyState(current.gateway.catalog)
+		next.gateway.inheritStateFrom(current.gateway)
 	}
 	next.gateway.restoreOAuthCatalog()
 	if err := next.gateway.validateModelAliases(); err != nil {

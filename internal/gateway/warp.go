@@ -176,11 +176,16 @@ func warpReportsExit(status int, retireOn429 bool) bool {
 // feeds the outcome back into the pool, and returns the response with a body
 // that releases the exit when closed. retireOn429 tells the pool to retire
 // the exit on a 429; the anonymous lane sets it, while keyed lanes leave it
-// false because there a 429 is handled by cooling the key instead. The egress
-// label is returned for telemetry ("warp:<public address>").
-func (g *Gateway) doWARPAttempt(ctx context.Context, req *http.Request, baseURL, model string, firstEventTimeout time.Duration, retireOn429 bool) (*http.Response, string, error) {
-	lease, err := g.warp.Acquire(ctx)
+// false because there a 429 is handled by cooling the (key, egress) pair
+// instead. avoid lists egress scopes the attempt must skip (the pair already
+// cooling for this key). The egress label is returned for telemetry
+// ("warp:<public address>").
+func (g *Gateway) doWARPAttempt(ctx context.Context, req *http.Request, baseURL, model string, firstEventTimeout time.Duration, retireOn429 bool, avoid map[string]bool) (*http.Response, string, error) {
+	lease, err := g.warp.AcquireAvoiding(ctx, avoid)
 	if err != nil {
+		if errors.Is(err, warp.ErrEgressUnavailable) {
+			return nil, "", err
+		}
 		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
 		}
@@ -229,6 +234,15 @@ func warpProxy(label string) *proxyTransport {
 		return nil
 	}
 	return &proxyTransport{name: label}
+}
+
+// warpEgressScope extracts the /64 quota scope from a "warp:<scope>" telemetry
+// label. It returns "" for anything that was not carried by WARP.
+func warpEgressScope(label string) string {
+	if !strings.HasPrefix(label, "warp:") {
+		return ""
+	}
+	return strings.TrimPrefix(label, "warp:")
 }
 
 // doWarpAnonymousUpstream is the anonymous lane with WARP as its only egress.
@@ -304,7 +318,7 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 			}
 			setRequestCredential(ctx, config.TierZen, "anonymous", "anonymous", true, nil)
 			started := time.Now()
-			resp, egress, err := g.doWARPAttempt(ctx, req, baseURL, route.ID, firstEventTimeout, true)
+			resp, egress, err := g.doWARPAttempt(ctx, req, baseURL, route.ID, firstEventTimeout, true, nil)
 			duration := time.Since(started)
 			lastResponse = replaceRetryResponse(lastResponse, resp)
 			if ctx.Err() != nil {
@@ -411,16 +425,20 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 }
 
 // observeKeyResultWARP is observeKeyResult for a keyed attempt that left
-// through WARP: the key still cools on an upstream rejection, but failures of
-// the tunnel itself (no exit, dial or first-event failure) are not the key's
-// fault and must not cool it.
-func (g *Gateway) observeKeyResultWARP(ctx context.Context, nodes *upstreamNodes, node *upstreamNode, resp *http.Response, err error) {
+// through WARP: a 429 cools only the (key, egress /64) pair because the free
+// tier's quota is scoped to that pair, leaving the key usable on every other
+// exit and the exit usable for other credentials. Failures of the tunnel
+// itself (no exit, dial or first-event failure) are not the key's fault and
+// must not cool it.
+func (g *Gateway) observeKeyResultWARP(ctx context.Context, nodes *upstreamNodes, node *upstreamNode, egress string, resp *http.Response, err error) {
 	if isDiagnosticRequest(ctx) {
 		return
 	}
 	status := upstreamStatus(resp)
+	scope := warpEgressScope(egress)
 	if err == nil && status/100 == 2 || isNonRetryableClientResponse(resp, err) {
 		nodes.MarkSuccess(node)
+		nodes.MarkPairSuccess(node, scope)
 		return
 	}
 	if err != nil && resp == nil {
@@ -428,10 +446,10 @@ func (g *Gateway) observeKeyResultWARP(ctx context.Context, nodes *upstreamNodes
 		// never judged this key. The pool already retired the exit.
 		return
 	}
-	// A 429 on the key lane is the key's rate limit: doWARPAttempt leaves the
-	// exit in the pool, and the key cools so the next attempt rotates keys.
-	if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
-		nodes.MarkFailure(node, resp, err)
+	// A 429 on the key lane is the (key, egress) pair's rate limit. The exit
+	// stays in the pool and the key stays ready on any other exit.
+	if resp != nil && resp.StatusCode == http.StatusTooManyRequests && scope != "" {
+		nodes.MarkPairFailure(node, scope, resp)
 		return
 	}
 	// A network-abuse 403 is scoped to the WARP exit, which the pool has just

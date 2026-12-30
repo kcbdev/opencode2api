@@ -46,6 +46,10 @@ const scaleDownDelay = 60 * time.Second
 // tell a retiring pool apart from a temporary capacity wait.
 var ErrClosed = errors.New("WARP pool is closed")
 
+// ErrEgressUnavailable reports that every active exit sits on an egress scope
+// the caller asked to avoid, so another attempt would repeat the same answer.
+var ErrEgressUnavailable = errors.New("no WARP exit outside the avoided egress scopes")
+
 type logger interface {
 	Debugf(string, ...interface{})
 	Infof(string, ...interface{})
@@ -290,16 +294,31 @@ func (p *Pool) desiredLocked() int {
 }
 
 func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
+	return p.AcquireAvoiding(ctx, nil)
+}
+
+// AcquireAvoiding is Acquire with a set of egress scopes to skip. A keyed
+// request uses it to avoid the /64 scopes already cooling for that specific key
+// while continuing to reach the key through fresh exits. Avoided exits stay in
+// the ring for every other key and the anonymous lane. When every active exit
+// is avoided, the call fails immediately with ErrEgressUnavailable instead of
+// waiting for a replacement that may never come.
+func (p *Pool) AcquireAvoiding(ctx context.Context, avoid map[string]bool) (*Lease, error) {
 	for {
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
 			return nil, ErrClosed
 		}
+		eligible := 0
 		for attempts := 0; attempts < len(p.active); attempts++ {
 			index := p.next % len(p.active)
 			p.next = (p.next + 1) % len(p.active)
 			active := p.active[index]
+			if avoid[active.egressKey()] {
+				continue
+			}
+			eligible++
 			if active.addRef() {
 				p.inflight++
 				p.mu.Unlock()
@@ -307,6 +326,10 @@ func (p *Pool) Acquire(ctx context.Context) (*Lease, error) {
 				p.startRefill()
 				return &Lease{pool: p, exit: active}, nil
 			}
+		}
+		if len(p.active) > 0 && eligible == 0 {
+			p.mu.Unlock()
+			return nil, ErrEgressUnavailable
 		}
 		p.waiting++
 		changed := p.changed
@@ -365,6 +388,24 @@ func (p *Pool) HasUntriedActive(tried map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+// ActiveEgressKeys returns the egress scopes of every active exit so keyed
+// selection can tell whether a key still has an exit outside its own cooling
+// scopes.
+func (p *Pool) ActiveEgressKeys() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	keys := make([]string, 0, len(p.active))
+	for _, active := range p.active {
+		if active.isPenalized() {
+			continue
+		}
+		if key := active.egressKey(); key != "" {
+			keys = append(keys, key)
+		}
+	}
+	return keys
 }
 
 // Fail drops an exit that cannot carry traffic even though the upstream never

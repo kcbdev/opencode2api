@@ -25,6 +25,7 @@ import (
 	"opencode2api/internal/models"
 	wire "opencode2api/internal/protocol"
 	"opencode2api/internal/telemetry"
+	"opencode2api/internal/warp"
 )
 
 // DebugKeyOverride pins one inference request to a single configured upstream
@@ -1065,7 +1066,7 @@ func (g *Gateway) doSelectedKeyUpstream(ctx context.Context, route models.Route,
 	var resp *http.Response
 	var egress string
 	if useWARP {
-		resp, egress, err = g.doWARPAttempt(ctx, req, baseURL, route.ID, time.Duration(g.cfg.Performance.FirstEventTimeoutSeconds)*time.Second, false)
+		resp, egress, err = g.doWARPAttempt(ctx, req, baseURL, route.ID, time.Duration(g.cfg.Performance.FirstEventTimeoutSeconds)*time.Second, false, node.cooledEgresses(time.Now().UnixNano()))
 	} else {
 		resp, err = doInferenceAttempt(g.inferenceClient(proxy, baseURL, route.ID), req, time.Duration(g.cfg.Performance.FirstEventTimeoutSeconds)*time.Second, g.attemptTimeout)
 	}
@@ -1133,6 +1134,11 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 	if _, pinned := relayOverrideFrom(ctx); pinned {
 		attemptLimit = 1
 	}
+	// After a key-lane 429, retry the same key through another WARP exit before
+	// rotating keys: the quota is scoped to the (key, egress /64) pair, so the
+	// same key still works on the other exits while other keys may share the
+	// same upstream account bucket.
+	var preferred *upstreamNode
 	for attempts < attemptLimit {
 		if ctx.Err() != nil {
 			// Same guard as the anonymous loop: an exhausted request budget
@@ -1142,7 +1148,16 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 			}
 			break
 		}
-		node := cursor.Next()
+		var node *upstreamNode
+		if preferred != nil {
+			if preferred.cooldownUntil.Load() <= time.Now().UnixNano() {
+				node = preferred
+			}
+			preferred = nil
+		}
+		if node == nil {
+			node = cursor.Next()
+		}
 		if node == nil {
 			break
 		}
@@ -1184,7 +1199,7 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 		var resp *http.Response
 		var egress string
 		if attemptUseWARP {
-			resp, egress, err = g.doWARPAttempt(ctx, req, baseURL, route.ID, time.Duration(g.cfg.Performance.FirstEventTimeoutSeconds)*time.Second, false)
+			resp, egress, err = g.doWARPAttempt(ctx, req, baseURL, route.ID, time.Duration(g.cfg.Performance.FirstEventTimeoutSeconds)*time.Second, false, node.cooledEgresses(time.Now().UnixNano()))
 		} else {
 			resp, err = doInferenceAttempt(g.inferenceClient(proxy, baseURL, route.ID), req, time.Duration(g.cfg.Performance.FirstEventTimeoutSeconds)*time.Second, g.attemptTimeout)
 		}
@@ -1201,12 +1216,19 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 			}
 			break
 		}
+		if attemptUseWARP && errors.Is(err, warp.ErrEgressUnavailable) {
+			lastErr = err
+			continue
+		}
 		recordProxy := proxy
 		proxyLabel := ""
 		if attemptUseWARP {
 			recordProxy = warpProxy(egress)
 			proxyLabel = egress
-			g.observeKeyResultWARP(ctx, nodes, node, resp, err)
+			g.observeKeyResultWARP(ctx, nodes, node, egress, resp, err)
+			if err == nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests && g.warp != nil && node.hasAvailableEgress(g.warp.ActiveEgressKeys(), time.Now().UnixNano()) {
+				preferred = node
+			}
 		} else {
 			proxyLabel = config.RedactURL(proxy.name)
 			g.observeKeyResult(ctx, nodes, node, proxy, resp, err)

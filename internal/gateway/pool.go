@@ -20,6 +20,7 @@ import (
 
 	"opencode2api/internal/config"
 	"opencode2api/internal/httpx"
+	"opencode2api/internal/warp"
 )
 
 // proxyTransport is one configured proxy route, or "direct", with its own HTTP
@@ -670,6 +671,12 @@ type upstreamNode struct {
 	proxyIndex     atomic.Int64
 	failures       atomic.Uint32
 	cooldownUntil  atomic.Int64
+	// pairUntil records key-lane 429 cooldowns per WARP egress scope (/64).
+	// The free tier's quota is scoped to the (credential, egress) pair, so a
+	// 429 on one exit must not cool the key on the other exits.
+	pairMu       sync.Mutex
+	pairUntil    map[string]int64
+	pairFailures map[string]uint32
 }
 
 // upstreamNodes is one tier's key pool. bindingsMu serializes rebinding and
@@ -678,6 +685,7 @@ type upstreamNode struct {
 type upstreamNodes struct {
 	nodes        []*upstreamNode
 	transports   *proxyTransports
+	warp         *warp.Pool
 	next         atomic.Uint64
 	cooldown     time.Duration
 	bindingsMu   sync.Mutex
@@ -922,6 +930,10 @@ func (c *nodeCursor) Next() *upstreamNode {
 		return nil
 	}
 	now := time.Now().UnixNano()
+	var egresses []string
+	if c.pool.warp != nil {
+		egresses = c.pool.warp.ActiveEgressKeys()
+	}
 	ready, healthyReady := -1, -1
 	var earliest, healthyEarliest int64
 	choice, healthyChoice := -1, -1
@@ -930,7 +942,7 @@ func (c *nodeCursor) Next() *upstreamNode {
 		node := c.pool.nodes[i]
 		proxy := c.pool.Proxy(node)
 		healthy := proxy != nil && proxy.healthy.Load()
-		until := node.cooldownUntil.Load()
+		until := node.effectiveUntil(now, egresses)
 		if until <= now {
 			if healthy {
 				healthyReady = i
@@ -964,6 +976,227 @@ func (c *nodeCursor) Next() *upstreamNode {
 func (p *upstreamNodes) MarkSuccess(node *upstreamNode) {
 	node.failures.Store(0)
 	node.cooldownUntil.Store(0)
+}
+
+// effectiveUntil is when the node can next serve a WARP attempt: its global
+// cooldown or, when every active exit is cooling for this key, the earliest
+// pair cooldown. A node with a usable (key, exit) pair is ready immediately.
+func (n *upstreamNode) effectiveUntil(now int64, egresses []string) int64 {
+	until := n.cooldownUntil.Load()
+	if pairUntil := n.unavailableUntil(now, egresses); pairUntil > until {
+		until = pairUntil
+	}
+	return until
+}
+
+// unavailableUntil returns the earliest time an active exit outside the key's
+// pair cooldowns becomes usable, or 0 when at least one active exit is already
+// usable (or when the pool has no active exits to judge).
+func (n *upstreamNode) unavailableUntil(now int64, egresses []string) int64 {
+	if n == nil || len(egresses) == 0 {
+		return 0
+	}
+	n.pairMu.Lock()
+	defer n.pairMu.Unlock()
+	if len(n.pairUntil) == 0 {
+		return 0
+	}
+	for scope, until := range n.pairUntil {
+		if until <= now {
+			delete(n.pairUntil, scope)
+			delete(n.pairFailures, scope)
+		}
+	}
+	if len(n.pairUntil) == 0 {
+		return 0
+	}
+	var earliest int64
+	for _, scope := range egresses {
+		until, cooling := n.pairUntil[scope]
+		if !cooling || until <= now {
+			return 0
+		}
+		if earliest == 0 || until < earliest {
+			earliest = until
+		}
+	}
+	return earliest
+}
+
+// cooledEgresses returns the egress scopes currently cooling for this key so
+// the next WARP attempt can acquire an exit outside them.
+func (n *upstreamNode) cooledEgresses(now int64) map[string]bool {
+	if n == nil {
+		return nil
+	}
+	n.pairMu.Lock()
+	defer n.pairMu.Unlock()
+	if len(n.pairUntil) == 0 {
+		return nil
+	}
+	cooling := make(map[string]bool, len(n.pairUntil))
+	for scope, until := range n.pairUntil {
+		if until > now {
+			cooling[scope] = true
+			continue
+		}
+		delete(n.pairUntil, scope)
+		delete(n.pairFailures, scope)
+	}
+	if len(cooling) == 0 {
+		return nil
+	}
+	return cooling
+}
+
+// MarkPairFailure cools one (key, egress /64) pair after a key-lane 429. The
+// key stays usable on the other exits and the exit stays usable for other keys
+// and the anonymous lane. Retry-After is honored exactly as on a whole-key
+// cooldown.
+func (p *upstreamNodes) MarkPairFailure(node *upstreamNode, scope string, resp *http.Response) {
+	if node == nil || scope == "" {
+		return
+	}
+	node.pairMu.Lock()
+	defer node.pairMu.Unlock()
+	if node.pairFailures == nil {
+		node.pairFailures = make(map[string]uint32)
+	}
+	if node.pairUntil == nil {
+		node.pairUntil = make(map[string]int64)
+	}
+	failures := node.pairFailures[scope] + 1
+	multiplier := time.Duration(1 << min(failures-1, 3))
+	delay := p.cooldown * multiplier
+	if resp != nil {
+		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After")); retryAfter > delay {
+			delay = retryAfter
+		}
+	}
+	node.pairFailures[scope] = failures
+	node.pairUntil[scope] = time.Now().Add(delay).UnixNano()
+}
+
+// hasAvailableEgress reports whether any active egress scope is outside the
+// key's cooling pairs.
+func (n *upstreamNode) hasAvailableEgress(egresses []string, now int64) bool {
+	if n == nil || len(egresses) == 0 {
+		return false
+	}
+	cooling := n.cooledEgresses(now)
+	for _, scope := range egresses {
+		if !cooling[scope] {
+			return true
+		}
+	}
+	return false
+}
+
+// MarkPairSuccess clears a (key, egress) cooldown after a success through it.
+func (p *upstreamNodes) MarkPairSuccess(node *upstreamNode, scope string) {
+	if node == nil || scope == "" {
+		return
+	}
+	node.pairMu.Lock()
+	delete(node.pairUntil, scope)
+	delete(node.pairFailures, scope)
+	node.pairMu.Unlock()
+}
+
+// inheritFrom copies per-key failure and cooldown state (including pair
+// cooldowns) from the runtime being replaced, matching keys by fingerprint so a
+// configuration save does not make cooling keys look freshly usable.
+func (p *upstreamNodes) inheritFrom(previous *upstreamNodes) {
+	if p == nil || previous == nil {
+		return
+	}
+	byID := make(map[string]*upstreamNode, len(previous.nodes))
+	for _, node := range previous.nodes {
+		byID[config.Fingerprint(node.key)] = node
+	}
+	for _, node := range p.nodes {
+		old := byID[config.Fingerprint(node.key)]
+		if old == nil {
+			continue
+		}
+		node.failures.Store(old.failures.Load())
+		node.cooldownUntil.Store(old.cooldownUntil.Load())
+		old.copyPairStateTo(node)
+	}
+}
+
+func (old *upstreamNode) copyPairStateTo(node *upstreamNode) {
+	old.pairMu.Lock()
+	defer old.pairMu.Unlock()
+	if len(old.pairUntil) == 0 {
+		return
+	}
+	now := time.Now().UnixNano()
+	node.pairMu.Lock()
+	defer node.pairMu.Unlock()
+	for scope, until := range old.pairUntil {
+		if until <= now {
+			continue
+		}
+		if node.pairUntil == nil {
+			node.pairUntil = make(map[string]int64)
+		}
+		if node.pairFailures == nil {
+			node.pairFailures = make(map[string]uint32)
+		}
+		node.pairUntil[scope] = until
+		if failures := old.pairFailures[scope]; failures > 0 {
+			node.pairFailures[scope] = failures
+		}
+	}
+}
+
+// inheritFrom carries the anonymous lane's breaker and per-proxy cooldowns to
+// a rebuilt runtime so a config save does not reopen a tripped lane.
+func (p *anonymousNodes) inheritFrom(previous *anonymousNodes) {
+	if p == nil || previous == nil {
+		return
+	}
+	p.breakerUntil.Store(previous.breakerUntil.Load())
+	p.breakerStrikes.Store(previous.breakerStrikes.Load())
+	p.consecutive.Store(previous.consecutive.Load())
+	byName := make(map[string]*anonymousNode, len(previous.nodes))
+	for _, node := range previous.nodes {
+		if node.proxy != nil {
+			byName[node.proxy.name] = node
+		}
+	}
+	for _, node := range p.nodes {
+		if node.proxy == nil {
+			continue
+		}
+		old := byName[node.proxy.name]
+		if old == nil {
+			continue
+		}
+		node.failures.Store(old.failures.Load())
+		node.cooldownUntil.Store(old.cooldownUntil.Load())
+	}
+}
+
+// inheritStateFrom copies cooldown and breaker state across a runtime rebuild
+// triggered by a configuration apply or reload.
+func (g *Gateway) inheritStateFrom(previous *Gateway) {
+	if g == nil || previous == nil {
+		return
+	}
+	g.zenNodes.inheritFrom(previous.zenNodes)
+	g.goNodes.inheritFrom(previous.goNodes)
+	g.anonymous.inheritFrom(previous.anonymous)
+	byName := make(map[string]*proxyTransport, len(previous.transports.items))
+	for _, transport := range previous.transports.items {
+		byName[transport.name] = transport
+	}
+	for _, transport := range g.transports.items {
+		if old := byName[transport.name]; old != nil {
+			transport.blockedUntil.Store(old.blockedUntil.Load())
+		}
+	}
 }
 
 // MarkFailure cools node down after an error or a 401, 403, 429 or 5xx

@@ -177,6 +177,8 @@ func New(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, war
 		attemptTimeout: attemptDeadline(cfg),
 		freeTierBlock:  time.Duration(cfg.Performance.FreeTierBlockSeconds) * time.Second,
 	}
+	gateway.zenNodes.warp = warpPool
+	gateway.goNodes.warp = warpPool
 	gateway.restoreOAuthCatalog()
 	return gateway, nil
 }
