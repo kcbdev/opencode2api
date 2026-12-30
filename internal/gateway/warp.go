@@ -450,6 +450,12 @@ func (g *Gateway) observeKeyResultWARP(ctx context.Context, nodes *upstreamNodes
 	// stays in the pool and the key stays ready on any other exit.
 	if resp != nil && resp.StatusCode == http.StatusTooManyRequests && scope != "" {
 		nodes.MarkPairFailure(node, scope, resp)
+		// Once the scope is rate-limited for every WARP-eligible key, keeping
+		// the exit in the ring can only produce ErrEgressUnavailable. Retire it
+		// so a fresh registration with a new /64 can restore keyed traffic.
+		if g.warp != nil && nodes.allWarpNodesCoolingOn(scope, time.Now().UnixNano()) {
+			g.warp.RetireEgress(scope, "HTTP 429 (all keys cooling)")
+		}
 		return
 	}
 	// A network-abuse 403 is scoped to the WARP exit, which the pool has just

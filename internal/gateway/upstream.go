@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -1085,6 +1086,28 @@ func (g *Gateway) doSelectedKeyUpstream(ctx context.Context, route models.Route,
 	return resp, nil, 1
 }
 
+// rateLimitedResponse builds a local 429 for the case where every
+// (key, WARP exit) pair is cooling. Returning 502 "all upstream attempts
+// failed" for a known rate limit made the client retry into the same cooldown
+// and hid the real cause; this keeps Retry-After and lets the handler fall back
+// to the anonymous lane when one is available.
+func rateLimitedResponse(retryAfter time.Duration) *http.Response {
+	seconds := int(math.Ceil(retryAfter.Seconds()))
+	if seconds < 1 {
+		seconds = 1
+	}
+	body := `{"error":{"message":"all keyed WARP exits are rate-limited; retry later","type":"upstream_error"}}`
+	return &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Status:     "429 Too Many Requests",
+		Header: http.Header{
+			"Content-Type": {"application/json"},
+			"Retry-After":  {strconv.Itoa(seconds)},
+		},
+		Body: io.NopCloser(strings.NewReader(body)),
+	}
+}
+
 // doKeyUpstream rotates through the keys of route.Tier, starting from the
 // session's affinity key, for at most Retry.MaxAttempts attempts; free-model
 // bodies are shaped first (see shapeKeyBody). Every attempt is fed to
@@ -1150,13 +1173,28 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 		}
 		var node *upstreamNode
 		if preferred != nil {
-			if preferred.cooldownUntil.Load() <= time.Now().UnixNano() {
+			now := time.Now().UnixNano()
+			if preferred.effectiveUntil(now, nodes.activeEgresses()) <= now {
 				node = preferred
 			}
 			preferred = nil
 		}
 		if node == nil {
-			node = cursor.Next()
+			if useWARP {
+				now := time.Now().UnixNano()
+				var retryAt int64
+				node, retryAt = cursor.nextReady(now)
+				if node == nil {
+					if lastResponse == nil && retryAt > now {
+						delay := time.Duration(retryAt - now)
+						g.logger.Warn("all keyed WARP exit pairs are cooling; returning 429", "component", "upstream", "event", "key_egress_exhausted", "request_id", ids.Request, "tier", route.Tier, "retry_after", delay.Round(time.Second).String())
+						return rateLimitedResponse(delay), nil, attempts
+					}
+					break
+				}
+			} else {
+				node = cursor.Next()
+			}
 		}
 		if node == nil {
 			break

@@ -930,10 +930,7 @@ func (c *nodeCursor) Next() *upstreamNode {
 		return nil
 	}
 	now := time.Now().UnixNano()
-	var egresses []string
-	if c.pool.warp != nil {
-		egresses = c.pool.warp.ActiveEgressKeys()
-	}
+	egresses := c.pool.activeEgresses()
 	ready, healthyReady := -1, -1
 	var earliest, healthyEarliest int64
 	choice, healthyChoice := -1, -1
@@ -971,6 +968,65 @@ func (c *nodeCursor) Next() *upstreamNode {
 	}
 	c.next = (choice + 1) % len(c.pool.nodes)
 	return c.pool.nodes[choice]
+}
+
+// nextReady is Next restricted to keys that can serve immediately. A key is
+// cooling when its global cooldown is active or every active WARP exit is in
+// its pair cooldowns. When no key is ready it returns nil and the earliest
+// UnixNano time one becomes usable again, so callers can report a Retry-After
+// instead of spending their attempt budget on immediate ErrEgressUnavailable
+// failures.
+func (c *nodeCursor) nextReady(now int64) (*upstreamNode, int64) {
+	if c.pool == nil {
+		return nil, 0
+	}
+	return c.nextReadyWithEgresses(now, c.pool.activeEgresses())
+}
+
+func (c *nodeCursor) nextReadyWithEgresses(now int64, egresses []string) (*upstreamNode, int64) {
+	if c.pool == nil || len(c.pool.nodes) == 0 {
+		return nil, 0
+	}
+	ready, healthyReady := -1, -1
+	var earliest int64
+	for offset := range len(c.pool.nodes) {
+		i := (c.next + offset) % len(c.pool.nodes)
+		node := c.pool.nodes[i]
+		proxy := c.pool.Proxy(node)
+		healthy := proxy != nil && proxy.healthy.Load()
+		until := node.effectiveUntil(now, egresses)
+		if until <= now {
+			if healthy {
+				healthyReady = i
+				break
+			}
+			if ready < 0 {
+				ready = i
+			}
+			continue
+		}
+		if earliest == 0 || until < earliest {
+			earliest = until
+		}
+	}
+	choice := healthyReady
+	if choice < 0 {
+		choice = ready
+	}
+	if choice < 0 {
+		return nil, earliest
+	}
+	c.next = (choice + 1) % len(c.pool.nodes)
+	return c.pool.nodes[choice], earliest
+}
+
+// activeEgresses returns the egress scopes of the WARP exits currently
+// available to the pool, or nil when WARP is not in use.
+func (p *upstreamNodes) activeEgresses() []string {
+	if p == nil || p.warp == nil {
+		return nil
+	}
+	return p.warp.ActiveEgressKeys()
 }
 
 func (p *upstreamNodes) MarkSuccess(node *upstreamNode) {
@@ -1090,6 +1146,39 @@ func (n *upstreamNode) hasAvailableEgress(egresses []string, now int64) bool {
 		}
 	}
 	return false
+}
+
+// coolingOn reports whether the node's (key, egress) pair for scope is
+// currently rate-limited and therefore unusable until its cooldown expires.
+func (n *upstreamNode) coolingOn(scope string, now int64) bool {
+	if n == nil || scope == "" {
+		return false
+	}
+	n.pairMu.Lock()
+	defer n.pairMu.Unlock()
+	until, cooling := n.pairUntil[scope]
+	return cooling && until > now
+}
+
+// allWarpNodesCoolingOn reports whether every WARP-eligible (unbound) key has
+// an active pair cooldown for scope. Bound keys do not traverse WARP and are
+// ignored. It returns false when the pool has no WARP-eligible keys or scope
+// is empty.
+func (p *upstreamNodes) allWarpNodesCoolingOn(scope string, now int64) bool {
+	if p == nil || scope == "" {
+		return false
+	}
+	found := false
+	for _, node := range p.nodes {
+		if node.bound {
+			continue
+		}
+		found = true
+		if !node.coolingOn(scope, now) {
+			return false
+		}
+	}
+	return found
 }
 
 // MarkPairSuccess clears a (key, egress) cooldown after a success through it.

@@ -408,6 +408,33 @@ func (p *Pool) ActiveEgressKeys() []string {
 	return keys
 }
 
+// RetireEgress penalizes every active exit on an egress scope so it is replaced
+// by a fresh registration. It is used when the scope is rate-limited for every
+// WARP-eligible key: the exit is then unusable for keyed traffic and keeping it
+// would only reproduce ErrEgressUnavailable. It returns the number of exits
+// retired.
+func (p *Pool) RetireEgress(scope, reason string) int {
+	if p == nil || scope == "" {
+		return 0
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return 0
+	}
+	var matches []*exit
+	for _, candidate := range p.active {
+		if candidate.egressKey() == scope {
+			matches = append(matches, candidate)
+		}
+	}
+	p.mu.Unlock()
+	for _, candidate := range matches {
+		p.penalizeFor(candidate, reason, egressCooldown)
+	}
+	return len(matches)
+}
+
 // Fail drops an exit that cannot carry traffic even though the upstream never
 // produced an HTTP response, such as a broken WARP handshake or a stalled first
 // token. Retrying the same user-space tunnel would only repeat the stall.
